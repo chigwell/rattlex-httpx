@@ -2,6 +2,11 @@
 use crate::{Error, Result, Value, dumps, loads};
 use http_wire::{valid_name, valid_value, parse_length, body_allowed};
 
+unsafe extern "C" {
+    fn rx_decode(name: *const u8, size: usize, data: *const u8, len: usize,
+                 output: *mut u8, cap: usize) -> usize;
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Headers {
     pub fields: Vec<(String, String)>,
@@ -271,12 +276,39 @@ impl Response {
         if self.is_success() { Ok(()) } else { Err(Error::Status(self.status_code)) }
     }
 
-    pub fn text(&self) -> Result<&str> {
+    pub fn utf8(&self) -> Result<&str> {
         std::str::from_utf8(&self.content).map_err(|_| Error::Encoding)
     }
 
+    /// Decode the declared HTTP charset. JSON is always decoded as UTF-8.
+    pub fn text(&self) -> Result<String> {
+        let mut charset = "utf-8";
+        if let Some(mime) = self.headers.get("content-type") {
+            for param in mime.split(';').skip(1) {
+                if let Some((key, value)) = param.split_once('=') {
+                    if key.trim().eq_ignore_ascii_case("charset") {
+                        charset = value.trim().trim_matches('"');
+                        break;
+                    }
+                }
+            }
+        }
+        if charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("utf8") {
+            return Ok(self.utf8()?.to_string());
+        }
+        let capacity = self.content.len().checked_mul(4).ok_or(Error::BodyTooLarge)?;
+        let mut output = vec![0u8; capacity];
+        let n = unsafe {
+            rx_decode(charset.as_ptr(), charset.len(), self.content.as_ptr(),
+                      self.content.len(), output.as_mut_ptr(), capacity)
+        };
+        if n > capacity { return Err(Error::Encoding); }
+        output.truncate(n);
+        String::from_utf8(output).map_err(|_| Error::Encoding)
+    }
+
     pub fn json(&self) -> Result<Value> {
-        loads(self.text()?).map_err(|_| Error::Json)
+        loads(self.utf8()?).map_err(|_| Error::Json)
     }
 
     pub(crate) fn parse(raw: &[u8], req: &Request) -> Result<(Self, Option<usize>)> {

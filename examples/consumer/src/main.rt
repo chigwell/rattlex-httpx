@@ -37,6 +37,17 @@ fn offline() -> Result<()> {
     response.raise_for_status()?;
     assert_eq!(response.json()?, data);
 
+    let mut stream = client.stream(request.clone())?;
+    let mut prefix = [0u8; 1];
+    assert_eq!(stream.read(&mut prefix)?, 1);
+    assert_eq!(stream.collect()?.content, response.content[1..].to_vec());
+    let mut other = Response::new(200, &[0xe9]);
+    other.headers.set("Content-Type", "text/plain; charset=ISO-8859-1");
+    assert_eq!(other.text()?, "é");
+    assert_eq!(other.utf8().unwrap_err(), Error::Encoding);
+    other.headers.set("Content-Type", "text/plain; charset=UTF-8//IGNORE");
+    assert_eq!(other.text().unwrap_err(), Error::Encoding);
+
     let async_client = AsyncClient::with_config(config)?;
     let response = block_on(async_client.send(request))?;
     assert_eq!(response.status_code, 201);
@@ -207,6 +218,16 @@ async fn asynchronous(client: &AsyncClient, http: &str, h2: &str) -> Result<()> 
     assert_eq!(client.get(&format!("{http}/version")).await?.text()?, "HTTP/1.1");
     assert_eq!(client.get(&format!("{h2}/version")).await?.text()?, "HTTP/2");
     pair(client, h2).await?;
+    let mut stream = client.stream(Request::new("GET", &format!("{h2}/large"))).await?;
+    let mut buf = [0u8; 1024];
+    let mut total = 0;
+    loop {
+        let n = stream.read_async(&mut buf).await?;
+        if n == 0 { break; }
+        assert!(buf[..n].iter().all(|b| *b == b'x'));
+        total += n;
+    }
+    assert_eq!(total, 262144);
 
     let hold = client.stream(Request::new("GET", &format!("{h2}/hold"))).await?;
     let peer = client.stream(Request::new("GET", &format!("{h2}/peer"))).await?;

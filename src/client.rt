@@ -57,8 +57,10 @@ impl Stream {
                 }
                 self.response.content.extend_from_slice(&buffer[..n]);
             }
-        } else if self.response.content.len() > self.limit {
-            return Err(Error::BodyTooLarge);
+        } else {
+            let skip = self.offset.min(self.response.content.len());
+            if self.response.content.len() - skip > self.limit { return Err(Error::BodyTooLarge); }
+            if skip > 0 { self.response.content.drain(..skip); }
         }
         Ok(self.response)
     }
@@ -163,8 +165,10 @@ impl Client {
     }
 
     fn before(&self, req: &mut Request) -> Result<()> {
-        if let Some(hook) = self.config.on_request { hook(req)?; }
-        req.url = resolve("", &req.url).ok_or(Error::InvalidUrl)?;
+        if let Some(hook) = self.config.on_request {
+            hook(req)?;
+            req.url = resolve("", &req.url).ok_or(Error::InvalidUrl)?;
+        }
         req.headers.validate()?;
         Ok(())
     }

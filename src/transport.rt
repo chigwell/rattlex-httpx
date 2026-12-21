@@ -6,6 +6,28 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::future::{poll_fn, Future};
 use http_wire::{append_field, valid_name};
 
+// Keep these in sync with native/transport.h. All ABI options use i32.
+const RX_METHOD: i32 = 1;
+const RX_URL: i32 = 2;
+const RX_HEADER: i32 = 3;
+const RX_BODY: i32 = 4;
+const RX_CA: i32 = 5;
+const RX_PROXY: i32 = 6;
+const RX_USER: i32 = 7;
+const RX_PASSWORD: i32 = 8;
+const RX_CERT: i32 = 9;
+const RX_KEY: i32 = 10;
+const RX_FILE: i32 = 11;
+
+const RX_HTTP2: i32 = 1;
+const RX_ENV: i32 = 2;
+const RX_DIGEST: i32 = 4;
+const RX_NO_VERIFY: i32 = 8;
+const RX_STREAM_UPLOAD: i32 = 16;
+const RX_NO_DECODE: i32 = 32;
+const RX_COOKIES: i32 = 64;
+const RX_NETRC: i32 = 128;
+
 unsafe extern "C" {
     fn rx_client(limit: usize, keep: usize, expiry: usize) -> *mut u8;
     fn rx_close(client: *mut u8);
@@ -98,114 +120,153 @@ impl Pool {
         }
         let handle = unsafe { rx_request(self.0) };
         if handle.is_null() { return Err(Error::Allocation); }
-        let r = Transfer(handle);
-        r.set(1, req.method.as_bytes())?;
-        r.set(2, req.url.as_bytes())?;
+        let r = Transfer { handle, notifier: None };
+        r.set(RX_METHOD, req.method.as_bytes())?;
+        r.set(RX_URL, req.url.as_bytes())?;
         let mut line = Vec::new();
         for (name, value) in &req.headers.fields {
             line.clear();
             append_field(&mut line, name.as_bytes(), value.as_bytes());
-            r.set(3, &line[..line.len() - 2])?;
+            r.set(RX_HEADER, &line[..line.len() - 2])?;
         }
         let mut flags = 0;
-        if cfg.http2 { flags |= 1; }
-        if cfg.trust_env { flags |= 2; }
-        if !cfg.verify { flags |= 8; }
-        if !req.decode { flags |= 32; }
-        if cfg.cookies && req.headers.get("cookie").is_none() { flags |= 64; }
-        if cfg.netrc { flags |= 128; }
+        if cfg.http2 { flags |= RX_HTTP2; }
+        if cfg.trust_env { flags |= RX_ENV; }
+        if !cfg.verify { flags |= RX_NO_VERIFY; }
+        if !req.decode { flags |= RX_NO_DECODE; }
+        if cfg.cookies && req.headers.get("cookie").is_none() { flags |= RX_COOKIES; }
+        if cfg.netrc { flags |= RX_NETRC; }
         if streaming {
             if req.file.is_some() || !req.body.is_empty() { return Err(Error::InvalidInput); }
-            flags |= 16;
+            flags |= RX_STREAM_UPLOAD;
         } else if let Some(file) = &req.file {
-            r.set(11, file.as_bytes())?;
+            r.set(RX_FILE, file.as_bytes())?;
         } else if !req.body.is_empty() {
-            r.set(4, &req.body)?;
+            r.set(RX_BODY, &req.body)?;
         }
-        if !cfg.ca_file.is_empty() { r.set(5, cfg.ca_file.as_bytes())?; }
-        if !cfg.proxy.is_empty() { r.set(6, cfg.proxy.as_bytes())?; }
+        if !cfg.ca_file.is_empty() { r.set(RX_CA, cfg.ca_file.as_bytes())?; }
+        if !cfg.proxy.is_empty() { r.set(RX_PROXY, cfg.proxy.as_bytes())?; }
         if let Some(auth) = &req.auth {
-            if auth.digest { flags |= 4; }
-            r.set(7, auth.username.as_bytes())?;
-            r.set(8, auth.password.as_bytes())?;
+            if auth.digest { flags |= RX_DIGEST; }
+            r.set(RX_USER, auth.username.as_bytes())?;
+            r.set(RX_PASSWORD, auth.password.as_bytes())?;
         }
-        if !cfg.cert_file.is_empty() { r.set(9, cfg.cert_file.as_bytes())?; }
-        if !cfg.key_file.is_empty() { r.set(10, cfg.key_file.as_bytes())?; }
+        if !cfg.cert_file.is_empty() { r.set(RX_CERT, cfg.cert_file.as_bytes())?; }
+        if !cfg.key_file.is_empty() { r.set(RX_KEY, cfg.key_file.as_bytes())?; }
         let t = req.timeout.unwrap_or(cfg.timeout);
         check(unsafe { rx_start(handle, flags, t.pool_ms, t.connect_ms, t.read_ms, t.write_ms) })?;
         Ok(r)
     }
 }
 
-pub(crate) struct Transfer(*mut u8);
+pub(crate) struct Transfer {
+    handle: *mut u8,
+    notifier: Option<Arc<Notifier>>,
+}
 unsafe impl Send for Transfer {}
 
 impl Drop for Transfer {
     fn drop(&mut self) {
+        if let Some(notifier) = &self.notifier {
+            notifier.state.lock().unwrap().stop = true;
+            notifier.changed.notify_all();
+        }
         unsafe {
-            rx_cancel(self.0);
-            rx_free(self.0);
+            rx_cancel(self.handle);
+            rx_free(self.handle);
         }
     }
 }
 
-// A waiter owns a separate reference, including on thread creation failure.
-// Cancelling the owner releases the wait without freeing the handle under it.
+// A transfer lazily creates at most one observer. It is reused for all reads
+// and writes, including across a cancelled read future. The network loop never
+// calls Rattlex on a foreign thread. A retained ABI handle outlives rx_wait.
 struct Observer(*mut u8);
 unsafe impl Send for Observer {}
 impl Drop for Observer {
     fn drop(&mut self) { unsafe { rx_free(self.0); } }
 }
 
+struct State {
+    stop: bool,
+    kind: i32,
+    target: Option<Waker>,
+}
+
+struct Notifier {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
 impl Observer {
-    fn wait(self, kind: i32) { unsafe { rx_wait(self.0, kind); } }
+    fn run(self, notifier: Arc<Notifier>) {
+        loop {
+            let state = notifier.changed.wait_while(
+                notifier.state.lock().unwrap(), |s| !s.stop && s.target.is_none()
+            ).unwrap();
+            if state.stop { return; }
+            let kind = state.kind;
+            drop(state);
+            unsafe { rx_wait(self.0, kind); }
+            // Waking can synchronously poll or drop the future. Release the lock first.
+            let mut state = notifier.state.lock().unwrap();
+            if state.stop { return; }
+            let target = state.target.take();
+            drop(state);
+            if let Some(waker) = target { waker.wake(); }
+        }
+    }
 }
 
 impl Transfer {
     fn set(&self, key: i32, bytes: &[u8]) -> Result<()> {
-        check(unsafe { rx_set(self.0, key, bytes.as_ptr(), bytes.len()) })?;
+        check(unsafe { rx_set(self.handle, key, bytes.as_ptr(), bytes.len()) })?;
         Ok(())
     }
 
     async fn changed(&mut self, kind: i32) -> Result<()> {
-        // Never block the executor. Re-polling updates the waker without
-        // launching another waiter. rx_wait tests the predicate under lock.
-        let mut pending: Option<Arc<Mutex<Option<Waker>>>> = None;
+        if self.notifier.is_none() {
+            let notifier = Arc::new(Notifier {
+                state: Mutex::new(State { stop: false, kind, target: None }),
+                changed: Condvar::new(),
+            });
+            unsafe { rx_retain(self.handle); }
+            let observer = Observer(self.handle);
+            let worker = notifier.clone();
+            std::thread::Builder::new().spawn(move || observer.run(worker)).map_err(|_| Error::Io)?;
+            self.notifier = Some(notifier);
+        }
+        let notifier = self.notifier.as_ref().unwrap();
+        let mut armed = false;
         poll_fn(|cx| {
-            if let Some(slot) = &pending {
-                let mut guard = slot.lock().unwrap();
-                if guard.is_none() { return Poll::Ready(Ok(())); }
-                *guard = Some(cx.waker().clone());
-            } else {
-                let slot = Arc::new(Mutex::new(Some(cx.waker().clone())));
-                pending = Some(slot.clone());
-                unsafe { rx_retain(self.0); }
-                let observer = Observer(self.0);
-                let worker = std::thread::Builder::new().spawn(move || {
-                    observer.wait(kind);
-                    let target = slot.lock().unwrap().take();
-                    if let Some(waker) = target { waker.wake(); }
-                });
-                if worker.is_err() { return Poll::Ready(Err(Error::Io)); }
-            }
+            // Cloning and dropping a waker can run application code.
+            let wake = cx.waker().clone();
+            let mut state = notifier.state.lock().unwrap();
+            if armed && state.target.is_none() { return Poll::Ready(Ok(())); }
+            state.kind = kind;
+            let old = state.target.replace(wake);
+            drop(state);
+            drop(old);
+            armed = true;
+            notifier.changed.notify_all();
             Poll::Pending
         }).await
     }
 
     pub async fn head(&mut self, req: &Request, blocking: bool) -> Result<(Response, Option<usize>)> {
-        while check(unsafe { rx_poll(self.0, blocking as i32) })? == 0 {
+        while check(unsafe { rx_poll(self.handle, blocking as i32) })? == 0 {
             self.changed(0).await?;
         }
-        let n = unsafe { rx_headers(self.0, std::ptr::null_mut(), 0) };
+        let n = unsafe { rx_headers(self.handle, std::ptr::null_mut(), 0) };
         if n == 0 || n > 131072 { return Err(Error::Protocol); }
         let mut bytes = vec![0u8; n];
-        if unsafe { rx_headers(self.0, bytes.as_mut_ptr(), n) } != n { return Err(Error::Protocol); }
+        if unsafe { rx_headers(self.handle, bytes.as_mut_ptr(), n) } != n { return Err(Error::Protocol); }
         Response::parse(&bytes, req)
     }
 
     pub async fn read(&mut self, buf: &mut [u8], blocking: bool) -> Result<usize> {
         loop {
-            let n = unsafe { rx_read(self.0, buf.as_mut_ptr(), buf.len(), blocking as i32) };
+            let n = unsafe { rx_read(self.handle, buf.as_mut_ptr(), buf.len(), blocking as i32) };
             if n != -1 { return check(n); }
             self.changed(1).await?;
         }
@@ -215,7 +276,7 @@ impl Transfer {
         let mut offset = 0;
         loop {
             let part = &data[offset..];
-            let n = unsafe { rx_write(self.0, part.as_ptr(), part.len(), blocking as i32) };
+            let n = unsafe { rx_write(self.handle, part.as_ptr(), part.len(), blocking as i32) };
             if n == -1 { self.changed(2).await?; continue; }
             offset += check(n)?;
             if offset == data.len() { return Ok(()); }

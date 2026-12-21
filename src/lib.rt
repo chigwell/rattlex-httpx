@@ -56,8 +56,10 @@ pub struct Config {
 
 impl Config {
     pub fn new() -> Self {
+        let mut headers = Headers::new();
+        headers.add("User-Agent", "rattlex-httpx/0.1.0");
         Self {
-            base_url: String::new(), headers: Headers::new(), timeout: Timeout::millis(5000),
+            base_url: String::new(), headers, timeout: Timeout::millis(5000),
             max_connections: 100, max_keepalive: 20, keepalive_secs: 5, max_redirects: 20,
             max_body_bytes: 64 * 1024 * 1024, follow_redirects: false, http2: false,
             verify: true, trust_env: true, cookies: true, netrc: false,

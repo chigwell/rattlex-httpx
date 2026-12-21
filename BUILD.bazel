@@ -3,7 +3,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 cc_library(
     name = "transport",
-    srcs = ["native/transport.c", "native/url.c"],
+    srcs = ["native/charset.c", "native/transport.c", "native/url.c"],
     hdrs = glob(["native/*.h"]),
     linkopts = ["-l:libcurl.so.4", "-lpthread"],
 )

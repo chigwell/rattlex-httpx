@@ -40,7 +40,7 @@ let req = Request::new("GET", "/search")
 - `Multipart::new().field("name", "alice").file("file", "hello.txt", "text/plain", b"hello")`
   builds a buffered multipart body. Pass it to `req.multipart(parts)?`.
 - `header` appends an entry. Request entries override client defaults of the same
-  name. Use `headers.set` to replace, `remove` to delete, `get` for the first
+  name. The default User-Agent is `rattlex-httpx/0.1.0`. Use `headers.set` to replace, `remove` to delete, `get` for the first
   value and `get_all` for duplicates. Names are case-insensitive. Header injection
   and conflicting framing are errors. The transport chooses transfer encoding.
 - Use `Auth::basic`, `Auth::digest`, an Authorization header or a request hook.
@@ -52,7 +52,8 @@ let req = Request::new("GET", "/search")
 `Response` exposes `status_code`, `http_version`, `url`, `headers`, `content`
 and `history` (status and URL for each followed redirect). A 404 still returns a
 response. `is_success()` tests for 2xx, and `raise_for_status()?` returns
-`Error::Status(code)` for other statuses. `text()?` borrows UTF-8, `json()?`
+`Error::Status(code)` for other statuses. `text()?` decodes the declared charset via glibc iconv (UTF-8 by default),
+`utf8()?` borrows UTF-8, `json()?`
 parses JSON. Keep `content` for binary data. The original headers may contain
 the compressed size even though the body has been decoded. Use `req.raw()`
 to keep content coding intact.
@@ -115,7 +116,7 @@ reports `Unrepeatable`. Use a buffered body or file when replay is needed.
 The [consumer](../examples/consumer/src/main.rt) and [runner](../integration/run.py)
 exercise both clients, URL parameters, forms, multipart, auth, cookies, proxy
 routing, limits, compression, errors, streaming, ALPN, multiplexing and cancellation.
-Differences include typed errors, UTF-8 text and headers, function-pointer hooks,
+Differences include typed errors, strict character decoding and UTF-8 headers, function-pointer hooks,
 a bounded buffered body and a client-scoped cookie jar without Python's mutable
 cookie object. There is no Python runtime, CLI, ASGI or WSGI adapter. Proxy schemes
 and decompression formats depend on the installed libcurl.
@@ -125,6 +126,6 @@ response-head parsing, framing checks and stream ownership. A C adapter uses
 one libcurl multi loop per client. libcurl handles socket I/O, DNS, HTTP/1.1 wire
 transfer (including chunk framing), cookies, compression and proxy negotiation.
 It uses OpenSSL for TLS and libnghttp2 for HTTP/2 and HPACK. Async calls use
-a waiting thread when a pending operation needs to wake the Rattlex executor.
+a single reusable waiter per transfer that has suspended. It wakes the Rattlex executor.
 Connection limits do not limit task counts. Bound application concurrency.
 The [wire proofs](../wire/README.md) cover only the named Rattlex operations.

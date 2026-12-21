@@ -1,0 +1,9 @@
+[package]
+name = "rattlex_httpx"
+version = "0.1.0"
+
+[toolchain]
+path = "../rattlex/rattlex"
+
+[dependencies]
+rattle_json = { git = "https://github.com/chigwell/rattle-json.git", version = "^0.2.0" }

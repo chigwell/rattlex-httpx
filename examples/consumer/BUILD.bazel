@@ -1,0 +1,12 @@
+load("@rattlex//bazel:rules.bzl", "rattlex_binary")
+
+rattlex_binary(
+    name = "consumer",
+    proved = False,
+    cc_deps = [],
+    foreign_stack = 1048576,
+    deps = [
+        "@rattlex//library/std",
+        "@rattlex_httpx//:rattlex_httpx",
+    ],
+)

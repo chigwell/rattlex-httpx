@@ -1,0 +1,27 @@
+from RattlexGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattlex.http_wire.crate.given use copy_bytes-given, parse_length-given, valid_name-given, valid_value-given
+from Rattlex.http_wire.specs use content_length, field_name, name_bytes, scan, value_bytes
+from RattlexGenerated.Prelude use ◌++◌, ◌≡◌
+
+-- Already scanned bytes are valid. The remainder determines the full result.
+abbrev pub valid_name {𝓁} : valid_name-given {𝓁, _}
+valid_name = record {
+  loop-byte = λ now. name_bytes now.byte-iterator ≡ field_name now.name.now;
+}
+
+abbrev pub valid_value {𝓁} : valid_value-given {𝓁, _}
+valid_value = record {
+  loop-byte = λ now. value_bytes now.byte-iterator ≡ value_bytes now.value.now;
+}
+
+abbrev pub parse_length {𝓁} : parse_length-given {𝓁, _}
+parse_length = record {
+  loop-byte = λ now. scan now.n now.byte-iterator ≡ content_length now.args.bytes.now;
+}
+
+abbrev pub copy_bytes {𝓁} : copy_bytes-given {𝓁, _}
+copy_bytes = record {
+  loop-byte = λ now. now.out.old ++ now.byte-iterator ≡ now.args.out.old ++ now.bytes.now;
+}

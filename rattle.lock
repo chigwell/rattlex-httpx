@@ -1,0 +1,34 @@
+{
+  "dependencies": [
+    "rattle_json"
+  ],
+  "format": 2,
+  "package": {
+    "name": "rattlex_httpx",
+    "version": "0.1.0"
+  },
+  "packages": {
+    "rattle_json": {
+      "commit": "ef1062ef067248bec91e0153b363ba9ac2518121",
+      "dependencies": [],
+      "module_sha256": "8e03475de48632aeb08d250f6e8468a7af994c0c51cccdfefb57637fac37fbe5",
+      "requested_by": {
+        "rattlex_httpx": {
+          "version": "^0.2.0"
+        }
+      },
+      "requires": {},
+      "source": {
+        "git": "https://github.com/chigwell/rattle-json.git"
+      },
+      "tags": [
+        "v0.2.0"
+      ],
+      "version": "0.2.0"
+    }
+  },
+  "toolchain": {
+    "module_sha256": "9f6daf04828909cbfa92815ed3787944604382480e59d50e161c7e75eacabbf1",
+    "path": "../rattlex/rattlex"
+  }
+}

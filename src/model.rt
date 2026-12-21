@@ -1,0 +1,321 @@
+//! HTTP fields retain order, spelling and repeated names.
+use crate::{Error, Result, Value, dumps, loads};
+use http_wire::{valid_name, valid_value, parse_length, body_allowed};
+
+#[derive(Clone, Debug, Default)]
+pub struct Headers {
+    pub fields: Vec<(String, String)>,
+}
+
+impl Headers {
+    pub fn new() -> Self { Self { fields: Vec::new() } }
+
+    pub fn add(&mut self, name: &str, value: &str) {
+        self.fields.push((name.to_string(), value.to_string()));
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.fields.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+    }
+
+    pub fn set(&mut self, name: &str, value: &str) {
+        self.remove(name);
+        self.add(name, value);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        for (key, value) in &self.fields {
+            if key.eq_ignore_ascii_case(name) { return Some(value.as_str()); }
+        }
+        None
+    }
+
+    pub fn get_all(&self, name: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        for (key, value) in &self.fields {
+            if key.eq_ignore_ascii_case(name) { out.push(value.as_str()); }
+        }
+        out
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        for (key, value) in &self.fields {
+            if !valid_name(key.as_bytes()) || !valid_value(value.as_bytes()) {
+                return Err(Error::InvalidHeader);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn length(&self) -> Result<Option<usize>> {
+        let mut length = None;
+        for field in self.get_all("content-length") {
+            for raw in field.split(',') {
+                let digits = raw.trim_matches(|ch| ch == ' ' || ch == '\t');
+                let n = parse_length(digits.as_bytes()).ok_or(Error::Protocol)?;
+                if let Some(prev) = length {
+                    if prev != n { return Err(Error::Protocol); }
+                }
+                length = Some(n);
+            }
+        }
+        if length.is_some() && self.get("transfer-encoding").is_some() {
+            return Err(Error::Protocol);
+        }
+        Ok(length)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Timeout {
+    pub pool_ms: usize,
+    pub connect_ms: usize,
+    pub read_ms: usize,
+    pub write_ms: usize,
+}
+
+impl Timeout {
+    pub fn millis(ms: usize) -> Self {
+        Self { pool_ms: ms, connect_ms: ms, read_ms: ms, write_ms: ms }
+    }
+}
+
+#[derive(Clone)]
+pub struct Auth {
+    pub username: String,
+    pub password: String,
+    pub digest: bool,
+}
+
+impl Auth {
+    pub fn basic(user: &str, password: &str) -> Self {
+        Self { username: user.to_string(), password: password.to_string(), digest: false }
+    }
+
+    pub fn digest(user: &str, password: &str) -> Self {
+        let mut auth = Self::basic(user, password);
+        auth.digest = true;
+        auth
+    }
+}
+
+pub fn encode(value: &str) -> String {
+    let mut out = String::new();
+    let hex = b"0123456789ABCDEF";
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 15) as usize] as char);
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+pub struct Request {
+    pub method: String,
+    pub url: String,
+    pub headers: Headers,
+    pub body: Vec<u8>,
+    pub file: Option<String>,
+    pub auth: Option<Auth>,
+    pub timeout: Option<Timeout>,
+    pub follow_redirects: Option<bool>,
+    pub decode: bool,
+}
+
+impl Request {
+    pub fn new(method: &str, url: &str) -> Self {
+        Self {
+            method: method.to_ascii_uppercase(), url: url.to_string(),
+            headers: Headers::new(), body: Vec::new(), file: None, auth: None,
+            timeout: None, follow_redirects: None, decode: true,
+        }
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.add(name, value);
+        self
+    }
+
+    pub fn param(mut self, name: &str, value: &str) -> Self {
+        if let Some(hash) = self.url.find('#') { self.url.truncate(hash); }
+        self.url.push(if self.url.contains('?') { '&' } else { '?' });
+        self.url.push_str(&encode(name));
+        self.url.push('=');
+        self.url.push_str(&encode(value));
+        self
+    }
+
+    pub fn content(mut self, bytes: &[u8]) -> Self {
+        self.file = None;
+        self.body = bytes.to_vec();
+        self
+    }
+
+    pub fn json(mut self, value: &Value) -> Self {
+        self.headers.set("Content-Type", "application/json");
+        self.content(dumps(value).as_bytes())
+    }
+
+    pub fn form(mut self, fields: &[(&str, &str)]) -> Self {
+        let mut body = String::new();
+        for &(key, value) in fields {
+            if !body.is_empty() { body.push('&'); }
+            body.push_str(&encode(key));
+            body.push('=');
+            body.push_str(&encode(value));
+        }
+        self.headers.set("Content-Type", "application/x-www-form-urlencoded");
+        self.content(body.as_bytes())
+    }
+
+    pub fn multipart(mut self, parts: Multipart) -> Result<Self> {
+        let (type_name, body) = parts.finish()?;
+        self.headers.set("Content-Type", &type_name);
+        self.file = None;
+        self.body = body;
+        Ok(self)
+    }
+
+    pub fn upload_file(mut self, path: &str) -> Self {
+        self.file = Some(path.to_string());
+        self.body.clear();
+        self
+    }
+
+    pub fn auth(mut self, auth: Auth) -> Self { self.auth = Some(auth); self }
+    pub fn timeout(mut self, t: Timeout) -> Self { self.timeout = Some(t); self }
+    pub fn follow_redirects(mut self, yes: bool) -> Self { self.follow_redirects = Some(yes); self }
+    pub fn raw(mut self) -> Self { self.decode = false; self }
+}
+
+struct Part {
+    name: String,
+    filename: Option<String>,
+    mime: String,
+    data: Vec<u8>,
+}
+
+pub struct Multipart { parts: Vec<Part> }
+
+fn quoted(value: &str) -> Result<String> {
+    if !valid_value(value.as_bytes()) { return Err(Error::InvalidHeader); }
+    Ok(value.replace("\\", "\\\\").replace("\"", "%22"))
+}
+
+impl Multipart {
+    pub fn new() -> Self { Self { parts: Vec::new() } }
+
+    pub fn field(mut self, name: &str, value: &str) -> Self {
+        self.parts.push(Part { name: name.to_string(), filename: None,
+            mime: String::new(), data: value.as_bytes().to_vec() });
+        self
+    }
+
+    pub fn file(mut self, name: &str, filename: &str, mime: &str, data: &[u8]) -> Self {
+        self.parts.push(Part { name: name.to_string(), filename: Some(filename.to_string()),
+            mime: mime.to_string(), data: data.to_vec() });
+        self
+    }
+
+    fn finish(self) -> Result<(String, Vec<u8>)> {
+        let mut boundary = "rattlex-httpx-boundary".to_string();
+        // The boundary must not occur in any part.
+        while self.parts.iter().any(|p| p.data.windows(boundary.len()).any(|s| s == boundary.as_bytes())) {
+            if boundary.len() >= 70 { return Err(Error::InvalidInput); }
+            boundary.push('x');
+        }
+        let mut out = Vec::new();
+        for part in self.parts {
+            let name = quoted(&part.name)?;
+            let mut head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
+            if let Some(file) = part.filename {
+                if !valid_value(part.mime.as_bytes()) { return Err(Error::InvalidHeader); }
+                head.push_str(&format!("; filename=\"{}\"\r\nContent-Type: {}", quoted(&file)?, part.mime));
+            }
+            out.extend_from_slice(head.as_bytes());
+            out.extend_from_slice(b"\r\n\r\n");
+            out.extend_from_slice(&part.data);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        Ok((format!("multipart/form-data; boundary={boundary}"), out))
+    }
+}
+
+#[derive(Debug)]
+pub struct Response {
+    pub status_code: u16,
+    pub http_version: String,
+    pub url: String,
+    pub headers: Headers,
+    pub content: Vec<u8>,
+    pub history: Vec<(u16, String)>,
+}
+
+impl Response {
+    pub fn new(status_code: u16, content: &[u8]) -> Self {
+        Self { status_code, http_version: "HTTP/1.1".to_string(), url: String::new(),
+            headers: Headers::new(), content: content.to_vec(), history: Vec::new() }
+    }
+
+    pub fn is_success(&self) -> bool { self.status_code >= 200 && self.status_code < 300 }
+
+    pub fn raise_for_status(&self) -> Result<()> {
+        if self.is_success() { Ok(()) } else { Err(Error::Status(self.status_code)) }
+    }
+
+    pub fn text(&self) -> Result<&str> {
+        std::str::from_utf8(&self.content).map_err(|_| Error::Encoding)
+    }
+
+    pub fn json(&self) -> Result<Value> {
+        loads(self.text()?).map_err(|_| Error::Json)
+    }
+
+    pub(crate) fn parse(raw: &[u8], req: &Request) -> Result<(Self, Option<usize>)> {
+        let head = std::str::from_utf8(raw).map_err(|_| Error::Protocol)?;
+        let mut lines = head.split("\r\n");
+        let mut status = lines.next().ok_or(Error::Protocol)?.split_whitespace();
+        let version = status.next().ok_or(Error::Protocol)?;
+        if version != "HTTP/1.1" && version != "HTTP/1.0" && version != "HTTP/2" {
+            return Err(Error::Protocol);
+        }
+        let code = status.next().ok_or(Error::Protocol)?;
+        if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Protocol);
+        }
+        let n = code.parse::<u16>().map_err(|_| Error::Protocol)?;
+        if n < 100 || n > 599 { return Err(Error::Protocol); }
+        let mut res = Self::new(n, &[]);
+        res.url = req.url.clone();
+        res.http_version = version.to_string();
+        for line in lines {
+            if line.is_empty() { break; }
+            let (key, value) = line.split_once(':').ok_or(Error::Protocol)?;
+            if !valid_name(key.as_bytes()) || !valid_value(value.as_bytes()) {
+                return Err(Error::Protocol);
+            }
+            res.headers.add(key, value.trim_matches(|ch| ch == ' ' || ch == '\t'));
+        }
+        if let Some(te) = res.headers.get("transfer-encoding") {
+            if version != "HTTP/1.1" || !te.eq_ignore_ascii_case("chunked") ||
+                res.headers.get_all("transfer-encoding").len() != 1 {
+                return Err(Error::Protocol);
+            }
+        }
+        let mut length = res.headers.length()?;
+        if !body_allowed(req.method == "HEAD", n) {
+            length = Some(0);
+        } else if req.decode && res.headers.get("content-encoding").is_some() {
+            length = None;
+        }
+        Ok((res, length))
+    }
+}

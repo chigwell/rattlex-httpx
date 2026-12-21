@@ -1,0 +1,341 @@
+use crate::{Config, Error, Pool, Request, Response, Result, Transfer, block_on, resolve};
+
+pub struct Client {
+    config: Config,
+    pool: Option<Pool>,
+}
+
+pub struct AsyncClient(Client);
+
+/// Dropping a live stream cancels only this transfer.
+pub struct Stream {
+    pub response: Response,
+    transfer: Option<Transfer>,
+    remaining: Option<usize>,
+    offset: usize,
+    limit: usize,
+}
+
+impl Stream {
+    async fn next(&mut self, buf: &mut [u8], blocking: bool) -> Result<usize> {
+        if buf.is_empty() { return Ok(0); }
+        if let Some(transfer) = &mut self.transfer {
+            // Check the transport's final status even when the declared length
+            // has been reached, e.g. a TLS or framing error at the end.
+            let n = transfer.read(buf, blocking).await?;
+            if let Some(left) = self.remaining {
+                if n > left || (n == 0 && left > 0) { return Err(Error::Protocol); }
+                self.remaining = Some(left - n);
+            }
+            return Ok(n);
+        }
+        let body = &self.response.content;
+        let n = http_wire::read_size(body.len().saturating_sub(self.offset), buf.len());
+        if n > 0 {
+            buf[..n].copy_from_slice(&body[self.offset..self.offset + n]);
+            self.offset += n;
+        }
+        Ok(n)
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        block_on(self.next(buf, true))
+    }
+
+    pub async fn read_async(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.next(buf, false).await
+    }
+
+    async fn drain(mut self, blocking: bool) -> Result<Response> {
+        if self.transfer.is_some() {
+            let mut buffer = vec![0u8; 16384];
+            loop {
+                let n = self.next(&mut buffer, blocking).await?;
+                if n == 0 { break; }
+                if n > self.limit.saturating_sub(self.response.content.len()) {
+                    return Err(Error::BodyTooLarge);
+                }
+                self.response.content.extend_from_slice(&buffer[..n]);
+            }
+        } else if self.response.content.len() > self.limit {
+            return Err(Error::BodyTooLarge);
+        }
+        Ok(self.response)
+    }
+
+    pub fn collect(self) -> Result<Response> { block_on(self.drain(true)) }
+    pub async fn collect_async(self) -> Result<Response> { self.drain(false).await }
+}
+
+/// An open request body. The end of the body is explicit, so dropping a writer
+/// before finish aborts the request instead of silently truncating the upload.
+pub struct Upload {
+    transfer: Transfer,
+    request: Request,
+    limit: usize,
+    hook: Option<fn(&Response) -> Result<()>>,
+}
+
+impl Upload {
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() { return Ok(()); }
+        block_on(self.transfer.write(bytes, true))
+    }
+
+    pub async fn write_async(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() { return Ok(()); }
+        self.transfer.write(bytes, false).await
+    }
+
+    async fn end(mut self, blocking: bool) -> Result<Stream> {
+        self.transfer.write(&[], blocking).await?;
+        let (response, remaining) = self.transfer.head(&self.request, blocking).await?;
+        if let Some(hook) = self.hook { hook(&response)?; }
+        if self.request.follow_redirects == Some(true) && location(&response).is_some() {
+            return Err(Error::Unrepeatable);
+        }
+        Ok(Stream { response, remaining, offset: 0, limit: self.limit, transfer: Some(self.transfer) })
+    }
+
+    pub fn finish_stream(self) -> Result<Stream> { block_on(self.end(true)) }
+    pub async fn finish_stream_async(self) -> Result<Stream> { self.end(false).await }
+    pub fn finish(self) -> Result<Response> { self.finish_stream()?.collect() }
+    pub async fn finish_async(self) -> Result<Response> {
+        self.finish_stream_async().await?.collect_async().await
+    }
+}
+
+fn location(response: &Response) -> Option<&str> {
+    match response.status_code {
+        301 | 302 | 303 | 307 | 308 => response.headers.get("location"),
+        _ => None,
+    }
+}
+
+// Both URLs have already been normalized by the same parser as the transport.
+fn origin(url: &str) -> &str {
+    let start = if url.starts_with("https://") { 8 } else { 7 };
+    let end = url[start..].find('/').unwrap_or(url.len() - start);
+    &url[..start + end]
+}
+
+fn redirect(req: &mut Request, status: u16, target: &str) -> Result<()> {
+    let url = resolve(&req.url, target).ok_or(Error::InvalidUrl)?;
+    if !origin(&req.url).eq_ignore_ascii_case(origin(&url)) {
+        req.auth = None;
+        req.headers.remove("authorization");
+        req.headers.remove("proxy-authorization");
+        req.headers.remove("host");
+    }
+    req.headers.remove("cookie");
+    if (status == 301 && req.method == "POST") ||
+       ((status == 302 || status == 303) && req.method != "HEAD") {
+        req.method = "GET".to_string();
+        req.file = None;
+        req.body.clear();
+        for key in ["content-length", "content-type", "transfer-encoding"] {
+            req.headers.remove(key);
+        }
+    }
+    req.url = url;
+    Ok(())
+}
+
+impl Client {
+    pub fn new() -> Result<Self> { Self::with_config(Config::new()) }
+
+    pub fn with_config(config: Config) -> Result<Self> {
+        config.headers.validate()?;
+        let pool = if config.mock.is_none() { Some(Pool::new(&config)?) } else { None };
+        Ok(Self { config, pool })
+    }
+
+    fn prepare(&self, mut req: Request) -> Result<Request> {
+        let cfg = &self.config;
+        req.url = resolve(&cfg.base_url, &req.url).ok_or(Error::InvalidUrl)?;
+        if req.auth.is_none() { req.auth = cfg.auth.clone(); }
+        if req.follow_redirects.is_none() { req.follow_redirects = Some(cfg.follow_redirects); }
+        let mut fields = cfg.headers.clone();
+        for (key, _) in &req.headers.fields { fields.remove(key); }
+        fields.fields.extend(req.headers.fields);
+        req.headers = fields;
+        Ok(req)
+    }
+
+    fn before(&self, req: &mut Request) -> Result<()> {
+        if let Some(hook) = self.config.on_request { hook(req)?; }
+        req.url = resolve("", &req.url).ok_or(Error::InvalidUrl)?;
+        req.headers.validate()?;
+        Ok(())
+    }
+
+    async fn open(&self, request: Request, blocking: bool) -> Result<Stream> {
+        let mut req = self.prepare(request)?;
+        let mut history = Vec::new();
+        loop {
+            self.before(&mut req)?;
+            let (mut response, remaining, transfer) = if let Some(mock) = self.config.mock {
+                let mut response = mock(&req)?;
+                response.url = req.url.clone();
+                (response, None, None)
+            } else {
+                let mut tx = self.pool.as_ref().ok_or(Error::Io)?.start(&self.config, &req, false)?;
+                let (response, length) = tx.head(&req, blocking).await?;
+                (response, length, Some(tx))
+            };
+            if let Some(hook) = self.config.on_response { hook(&response)?; }
+            if req.follow_redirects == Some(true) {
+                if let Some(target) = location(&response) {
+                    if history.len() >= self.config.max_redirects { return Err(Error::Redirects); }
+                    history.push((response.status_code, req.url.clone()));
+                    redirect(&mut req, response.status_code, target)?;
+                    continue;
+                }
+            }
+            response.history = history;
+            return Ok(Stream { response, remaining, transfer, offset: 0, limit: self.config.max_body_bytes });
+        }
+    }
+
+    pub fn upload(&self, request: Request) -> Result<Upload> {
+        let mut request = self.prepare(request)?;
+        self.before(&mut request)?;
+        let transfer = self.pool.as_ref().ok_or(Error::InvalidInput)?.start(&self.config, &request, true)?;
+        Ok(Upload { request, transfer, limit: self.config.max_body_bytes, hook: self.config.on_response })
+    }
+
+    pub fn stream(&self, req: Request) -> Result<Stream> { block_on(self.open(req, true)) }
+    pub fn send(&self, req: Request) -> Result<Response> { self.stream(req)?.collect() }
+    pub fn request(&self, method: &str, url: &str) -> Result<Response> {
+        self.send(Request::new(method, url))
+    }
+}
+
+impl AsyncClient {
+    pub fn new() -> Result<Self> { Self::with_config(Config::new()) }
+    pub fn with_config(config: Config) -> Result<Self> { Ok(Self(Client::with_config(config)?)) }
+    pub fn upload(&self, req: Request) -> Result<Upload> { self.0.upload(req) }
+    pub async fn stream(&self, req: Request) -> Result<Stream> { self.0.open(req, false).await }
+    pub async fn send(&self, req: Request) -> Result<Response> {
+        self.stream(req).await?.collect_async().await
+    }
+    pub async fn request(&self, method: &str, url: &str) -> Result<Response> {
+        self.send(Request::new(method, url)).await
+    }
+}
+
+pub fn request(method: &str, url: &str) -> Result<Response> {
+    Client::new()?.request(method, url)
+}
+
+impl Client {
+    pub fn get(&self, url: &str) -> Result<Response> {
+        self.send(Request::new("GET", url))
+    }
+}
+
+impl AsyncClient {
+    pub async fn get(&self, url: &str) -> Result<Response> {
+        self.send(Request::new("GET", url)).await
+    }
+}
+
+pub fn get(url: &str) -> Result<Response> {
+    Client::new()?.get(url)
+}
+
+impl Client {
+    pub fn head(&self, url: &str) -> Result<Response> {
+        self.send(Request::new("HEAD", url))
+    }
+}
+
+impl AsyncClient {
+    pub async fn head(&self, url: &str) -> Result<Response> {
+        self.send(Request::new("HEAD", url)).await
+    }
+}
+
+pub fn head(url: &str) -> Result<Response> {
+    Client::new()?.head(url)
+}
+
+impl Client {
+    pub fn delete(&self, url: &str) -> Result<Response> {
+        self.send(Request::new("DELETE", url))
+    }
+}
+
+impl AsyncClient {
+    pub async fn delete(&self, url: &str) -> Result<Response> {
+        self.send(Request::new("DELETE", url)).await
+    }
+}
+
+pub fn delete(url: &str) -> Result<Response> {
+    Client::new()?.delete(url)
+}
+
+impl Client {
+    pub fn options(&self, url: &str) -> Result<Response> {
+        self.send(Request::new("OPTIONS", url))
+    }
+}
+
+impl AsyncClient {
+    pub async fn options(&self, url: &str) -> Result<Response> {
+        self.send(Request::new("OPTIONS", url)).await
+    }
+}
+
+pub fn options(url: &str) -> Result<Response> {
+    Client::new()?.options(url)
+}
+
+impl Client {
+    pub fn post(&self, url: &str, content: &[u8]) -> Result<Response> {
+        self.send(Request::new("POST", url).content(content))
+    }
+}
+
+impl AsyncClient {
+    pub async fn post(&self, url: &str, content: &[u8]) -> Result<Response> {
+        self.send(Request::new("POST", url).content(content)).await
+    }
+}
+
+pub fn post(url: &str, content: &[u8]) -> Result<Response> {
+    Client::new()?.post(url, content)
+}
+
+impl Client {
+    pub fn put(&self, url: &str, content: &[u8]) -> Result<Response> {
+        self.send(Request::new("PUT", url).content(content))
+    }
+}
+
+impl AsyncClient {
+    pub async fn put(&self, url: &str, content: &[u8]) -> Result<Response> {
+        self.send(Request::new("PUT", url).content(content)).await
+    }
+}
+
+pub fn put(url: &str, content: &[u8]) -> Result<Response> {
+    Client::new()?.put(url, content)
+}
+
+impl Client {
+    pub fn patch(&self, url: &str, content: &[u8]) -> Result<Response> {
+        self.send(Request::new("PATCH", url).content(content))
+    }
+}
+
+impl AsyncClient {
+    pub async fn patch(&self, url: &str, content: &[u8]) -> Result<Response> {
+        self.send(Request::new("PATCH", url).content(content)).await
+    }
+}
+
+pub fn patch(url: &str, content: &[u8]) -> Result<Response> {
+    Client::new()?.patch(url, content)
+}

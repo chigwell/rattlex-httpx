@@ -1,0 +1,225 @@
+//! Raw handles never escape this module. The multi worker owns all socket I/O.
+//! Only the request owner reads/writes. A retained waiter may observe readiness.
+use crate::{Config, Error, Request, Response, Result};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::future::{poll_fn, Future};
+use http_wire::{append_field, valid_name};
+
+unsafe extern "C" {
+    fn rx_client(limit: usize, keep: usize, expiry: usize) -> *mut u8;
+    fn rx_close(client: *mut u8);
+    fn rx_request(client: *mut u8) -> *mut u8;
+    fn rx_set(r: *mut u8, key: i32, data: *const u8, len: usize) -> i32;
+    fn rx_start(r: *mut u8, flags: i32, pool: usize, connect: usize, read: usize, write: usize) -> i32;
+    fn rx_poll(r: *mut u8, wait: i32) -> i32;
+    fn rx_wait(r: *mut u8, kind: i32) -> i32;
+    fn rx_headers(r: *mut u8, buf: *mut u8, cap: usize) -> usize;
+    fn rx_read(r: *mut u8, buf: *mut u8, cap: usize, wait: i32) -> i32;
+    fn rx_write(r: *mut u8, data: *const u8, len: usize, wait: i32) -> i32;
+    fn rx_cancel(r: *mut u8);
+    fn rx_retain(r: *mut u8);
+    fn rx_free(r: *mut u8);
+}
+
+fn check(code: i32) -> Result<usize> {
+    if code >= 0 { return Ok(code as usize); }
+    Err(match code {
+        -2 => Error::InvalidInput,
+        -3 => Error::Tls,
+        -4 => Error::Connect,
+        -5 => Error::PoolTimeout,
+        -6 => Error::ConnectTimeout,
+        -7 => Error::ReadTimeout,
+        -8 => Error::WriteTimeout,
+        -9 => Error::Cancelled,
+        -10 => Error::Protocol,
+        -12 => Error::Allocation,
+        -13 => Error::Proxy,
+        _ => Error::Io,
+    })
+}
+
+struct Signal {
+    ready: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        *self.ready.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Run one future on the calling thread. Network I/O runs on the client loop.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let mut task = Box::pin(future);
+    let signal = Arc::new(Signal { ready: Mutex::new(false), changed: Condvar::new() });
+    let waker = Waker::from(signal.clone());
+    let mut context = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(result) = task.as_mut().poll(&mut context) {
+            return result;
+        }
+        let mut ready = signal.changed.wait_while(signal.ready.lock().unwrap(), |v| !*v).unwrap();
+        *ready = false;
+    }
+}
+
+pub(crate) struct Pool(*mut u8);
+// The native queue serializes submissions and refcounts outstanding transfers.
+unsafe impl Send for Pool {}
+unsafe impl Sync for Pool {}
+
+impl Drop for Pool {
+    fn drop(&mut self) { unsafe { rx_close(self.0); } }
+}
+
+impl Pool {
+    pub fn new(cfg: &Config) -> Result<Self> {
+        if cfg.max_connections == 0 { return Err(Error::InvalidInput); }
+        let handle = unsafe { rx_client(cfg.max_connections, cfg.max_keepalive, cfg.keepalive_secs) };
+        if handle.is_null() { return Err(Error::Io); }
+        Ok(Self(handle))
+    }
+
+    pub fn start(&self, cfg: &Config, req: &Request, streaming: bool) -> Result<Transfer> {
+        if !valid_name(req.method.as_bytes()) { return Err(Error::InvalidInput); }
+        req.headers.validate()?;
+        if req.headers.get("transfer-encoding").is_some() ||
+            req.headers.get_all("content-length").len() > 1 ||
+            req.headers.get_all("host").len() > 1 {
+            return Err(Error::InvalidHeader);
+        }
+        if let Some(raw) = req.headers.get("content-length") {
+            let n = http_wire::parse_length(raw.as_bytes()).ok_or(Error::InvalidHeader)?;
+            if streaming || req.file.is_some() || req.body.len() != n { return Err(Error::InvalidHeader); }
+        }
+        let handle = unsafe { rx_request(self.0) };
+        if handle.is_null() { return Err(Error::Allocation); }
+        let r = Transfer(handle);
+        r.set(1, req.method.as_bytes())?;
+        r.set(2, req.url.as_bytes())?;
+        let mut line = Vec::new();
+        for (name, value) in &req.headers.fields {
+            line.clear();
+            append_field(&mut line, name.as_bytes(), value.as_bytes());
+            r.set(3, &line[..line.len() - 2])?;
+        }
+        let mut flags = 0;
+        if cfg.http2 { flags |= 1; }
+        if cfg.trust_env { flags |= 2; }
+        if !cfg.verify { flags |= 8; }
+        if !req.decode { flags |= 32; }
+        if cfg.cookies && req.headers.get("cookie").is_none() { flags |= 64; }
+        if cfg.netrc { flags |= 128; }
+        if streaming {
+            if req.file.is_some() || !req.body.is_empty() { return Err(Error::InvalidInput); }
+            flags |= 16;
+        } else if let Some(file) = &req.file {
+            r.set(11, file.as_bytes())?;
+        } else if !req.body.is_empty() {
+            r.set(4, &req.body)?;
+        }
+        if !cfg.ca_file.is_empty() { r.set(5, cfg.ca_file.as_bytes())?; }
+        if !cfg.proxy.is_empty() { r.set(6, cfg.proxy.as_bytes())?; }
+        if let Some(auth) = &req.auth {
+            if auth.digest { flags |= 4; }
+            r.set(7, auth.username.as_bytes())?;
+            r.set(8, auth.password.as_bytes())?;
+        }
+        if !cfg.cert_file.is_empty() { r.set(9, cfg.cert_file.as_bytes())?; }
+        if !cfg.key_file.is_empty() { r.set(10, cfg.key_file.as_bytes())?; }
+        let t = req.timeout.unwrap_or(cfg.timeout);
+        check(unsafe { rx_start(handle, flags, t.pool_ms, t.connect_ms, t.read_ms, t.write_ms) })?;
+        Ok(r)
+    }
+}
+
+pub(crate) struct Transfer(*mut u8);
+unsafe impl Send for Transfer {}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        unsafe {
+            rx_cancel(self.0);
+            rx_free(self.0);
+        }
+    }
+}
+
+// A waiter owns a separate reference, including on thread creation failure.
+// Cancelling the owner releases the wait without freeing the handle under it.
+struct Observer(*mut u8);
+unsafe impl Send for Observer {}
+impl Drop for Observer {
+    fn drop(&mut self) { unsafe { rx_free(self.0); } }
+}
+
+impl Observer {
+    fn wait(self, kind: i32) { unsafe { rx_wait(self.0, kind); } }
+}
+
+impl Transfer {
+    fn set(&self, key: i32, bytes: &[u8]) -> Result<()> {
+        check(unsafe { rx_set(self.0, key, bytes.as_ptr(), bytes.len()) })?;
+        Ok(())
+    }
+
+    async fn changed(&mut self, kind: i32) -> Result<()> {
+        // Never block the executor. Re-polling updates the waker without
+        // launching another waiter. rx_wait tests the predicate under lock.
+        let mut pending: Option<Arc<Mutex<Option<Waker>>>> = None;
+        poll_fn(|cx| {
+            if let Some(slot) = &pending {
+                let mut guard = slot.lock().unwrap();
+                if guard.is_none() { return Poll::Ready(Ok(())); }
+                *guard = Some(cx.waker().clone());
+            } else {
+                let slot = Arc::new(Mutex::new(Some(cx.waker().clone())));
+                pending = Some(slot.clone());
+                unsafe { rx_retain(self.0); }
+                let observer = Observer(self.0);
+                let worker = std::thread::Builder::new().spawn(move || {
+                    observer.wait(kind);
+                    let target = slot.lock().unwrap().take();
+                    if let Some(waker) = target { waker.wake(); }
+                });
+                if worker.is_err() { return Poll::Ready(Err(Error::Io)); }
+            }
+            Poll::Pending
+        }).await
+    }
+
+    pub async fn head(&mut self, req: &Request, blocking: bool) -> Result<(Response, Option<usize>)> {
+        while check(unsafe { rx_poll(self.0, blocking as i32) })? == 0 {
+            self.changed(0).await?;
+        }
+        let n = unsafe { rx_headers(self.0, std::ptr::null_mut(), 0) };
+        if n == 0 || n > 131072 { return Err(Error::Protocol); }
+        let mut bytes = vec![0u8; n];
+        if unsafe { rx_headers(self.0, bytes.as_mut_ptr(), n) } != n { return Err(Error::Protocol); }
+        Response::parse(&bytes, req)
+    }
+
+    pub async fn read(&mut self, buf: &mut [u8], blocking: bool) -> Result<usize> {
+        loop {
+            let n = unsafe { rx_read(self.0, buf.as_mut_ptr(), buf.len(), blocking as i32) };
+            if n != -1 { return check(n); }
+            self.changed(1).await?;
+        }
+    }
+
+    pub async fn write(&mut self, data: &[u8], blocking: bool) -> Result<()> {
+        let mut offset = 0;
+        loop {
+            let part = &data[offset..];
+            let n = unsafe { rx_write(self.0, part.as_ptr(), part.len(), blocking as i32) };
+            if n == -1 { self.changed(2).await?; continue; }
+            offset += check(n)?;
+            if offset == data.len() { return Ok(()); }
+            if n == 0 { return Err(Error::Io); }
+        }
+    }
+}

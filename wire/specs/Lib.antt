@@ -1,0 +1,40 @@
+from RattlexGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌&&◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+
+abbrev pub token : ℕ → Bool
+token b =
+    (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122) ||
+    eqb b 33 || (leb 35 b && leb b 39) || eqb b 42 || eqb b 43 || eqb b 45 || eqb b 46 ||
+    eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
+
+abbrev pub name_bytes : List ℕ → Bool
+name_bytes [] = true
+name_bytes (b ∷ bs) = token b && name_bytes bs
+
+abbrev pub field_name : List ℕ → Bool
+field_name bs = ltb 0 (length bs) && name_bytes bs
+
+abbrev pub value_bytes : List ℕ → Bool
+value_bytes [] = true
+value_bytes (b ∷ bs) = (eqb b 9 || (leb 32 b && not (eqb b 127))) && value_bytes bs
+
+-- Arithmetic is unbounded here. Both failure conditions are part of the contract.
+abbrev pub decimal : ℕ → ℕ → Option ℕ
+decimal n b =
+    let next = n * 10 + (b - 48) in
+    cond (leb 48 b && leb b 57 && ltb next 18446744073709551616) (Some next) None
+
+abbrev pub scan : ℕ → List ℕ → Option ℕ
+scan n [] = Some n
+scan n (b ∷ bs) = elim (decimal n b) [ Some m ↦ scan m bs | None ↦ None ]
+
+abbrev pub content_length : List ℕ → Option ℕ
+content_length bs = cond (ltb 0 (length bs)) (scan 0 bs) None
+
+abbrev pub field_line : List ℕ → List ℕ → List ℕ
+field_line name value = name ++ [ 58, 32 ] ++ value ++ [ 13, 10 ]
+
+abbrev pub has_body : Bool → ℕ → Bool
+has_body head status =
+    not (head || (leb 100 status && ltb status 200) || eqb status 204 || eqb status 304)

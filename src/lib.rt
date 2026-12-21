@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+pub use rattle_json::{Value, dumps, loads};
+unsafe extern "C" {
+    fn rx_url(base: *const u8, bn: usize, url: *const u8, n: usize, out: *mut u8, cap: usize) -> i32;
+}
+
+pub fn resolve(base: &str, url: &str) -> Option<String> {
+    let mut out = vec![0u8; 65536];
+    let n = unsafe { rx_url(base.as_ptr(), base.len(), url.as_ptr(), url.len(), out.as_mut_ptr(), out.len()) };
+    if n < 0 { return None; }
+    out.truncate(n as usize);
+    String::from_utf8(out).ok()
+}
+
+mod model;
+pub use model::{Headers, Request, Response, Auth, Timeout, Multipart, encode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    InvalidInput, InvalidUrl, InvalidHeader, Tls, Connect, PoolTimeout, ConnectTimeout,
+    ReadTimeout, WriteTimeout, Cancelled, Protocol, Io, Allocation, Proxy, Encoding, Json,
+    Redirects, Status(u16), BodyTooLarge, Unrepeatable,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+mod transport;
+pub use transport::block_on;
+use transport::{Pool, Transfer};
+
+#[derive(Clone)]
+pub struct Config {
+    pub base_url: String,
+    pub headers: Headers,
+    pub timeout: Timeout,
+    pub max_connections: usize,
+    pub max_keepalive: usize,
+    pub keepalive_secs: usize,
+    pub max_redirects: usize,
+    pub max_body_bytes: usize,
+    pub follow_redirects: bool,
+    pub http2: bool,
+    pub verify: bool,
+    pub trust_env: bool,
+    pub cookies: bool,
+    pub netrc: bool,
+    pub ca_file: String,
+    pub proxy: String,
+    pub cert_file: String,
+    pub key_file: String,
+    pub auth: Option<Auth>,
+    pub on_request: Option<fn(&mut Request) -> Result<()>>,
+    pub on_response: Option<fn(&Response) -> Result<()>>,
+    pub mock: Option<fn(&Request) -> Result<Response>>,
+}
+
+impl Config {
+    pub fn new() -> Self {
+        Self {
+            base_url: String::new(), headers: Headers::new(), timeout: Timeout::millis(5000),
+            max_connections: 100, max_keepalive: 20, keepalive_secs: 5, max_redirects: 20,
+            max_body_bytes: 64 * 1024 * 1024, follow_redirects: false, http2: false,
+            verify: true, trust_env: true, cookies: true, netrc: false,
+            ca_file: String::new(), proxy: String::new(), cert_file: String::new(),
+            key_file: String::new(), auth: None, on_request: None, on_response: None, mock: None,
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self { Self::new() }
+}
+
+mod client;
+pub use client::{Client, AsyncClient, Upload, Stream, get, post, put, patch, delete, options, head, request};

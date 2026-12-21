@@ -1,0 +1,57 @@
+use super::{append_field, body_allowed, decimal_step, parse_length, read_size, valid_name, valid_value};
+
+#[test]
+fn names_and_values() {
+    assert!(valid_name(b"X-Trace_1"));
+    assert!(valid_name(b"!#$%&'*+-.^`|~"));
+    assert!(!valid_name(b""));
+    assert!(!valid_name(b"Host:"));
+    assert!(!valid_name(b"White space"));
+    assert!(valid_value(b""));
+    assert!(valid_value(b"\t \x80\xff"));
+    assert!(!valid_value(b"line\r\nInjected: 1"));
+    assert!(!valid_value(b"\0"));
+    assert!(!valid_value(b"\x7f"));
+}
+
+#[test]
+fn decimal_boundaries() {
+    assert!(decimal_step(12, b'3') == Some(123));
+    assert!(decimal_step(0, b'/') == None);
+    assert!(decimal_step(0, b':') == None);
+    assert!(decimal_step(1844674407370955161, b'5') == Some(usize::MAX));
+    assert!(decimal_step(1844674407370955161, b'6') == None);
+    assert!(decimal_step(usize::MAX, b'0') == None);
+}
+
+#[test]
+fn lengths() {
+    assert!(parse_length(b"") == None);
+    assert!(parse_length(b"0000") == Some(0));
+    assert!(parse_length(b"00042") == Some(42));
+    assert!(parse_length(b"0, 0") == None);
+    assert!(parse_length(b"12x") == None);
+    assert!(parse_length(b"+42") == None);
+    assert!(parse_length(b"18446744073709551615") == Some(usize::MAX));
+    assert!(parse_length(b"18446744073709551616") == None);
+}
+
+#[test]
+fn lines_preserve_prefix_and_repetitions() {
+    let mut out = Vec::new();
+    append_field(&mut out, b"X", b"1");
+    append_field(&mut out, b"X", b"2");
+    assert!(out.as_slice() == b"X: 1\r\nX: 2\r\n");
+}
+
+#[test]
+fn framing() {
+    assert!(body_allowed(false, 200));
+    assert!(!body_allowed(true, 200));
+    assert!(!body_allowed(false, 103));
+    assert!(!body_allowed(false, 204));
+    assert!(!body_allowed(false, 304));
+    assert!(read_size(5, 10) == 5);
+    assert!(read_size(10, 5) == 5);
+    assert!(read_size(0, 5) == 0);
+}

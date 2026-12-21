@@ -1,0 +1,249 @@
+#![dialect(Rust)]
+
+use rattlex_httpx::{
+    AsyncClient, Auth, Client, Config, Error, Multipart, Request, Response, Result, Timeout,
+    block_on, loads,
+};
+use std::future::{Future, poll_fn};
+use std::task::Poll;
+
+fn tag(req: &mut Request) -> Result<()> {
+    req.headers.set("X-Example", "consumer");
+    Ok(())
+}
+
+fn mock(req: &Request) -> Result<Response> {
+    assert_eq!(req.headers.get("x-example"), Some("consumer"));
+    if req.method == "GET" { return Ok(Response::new(429, b"busy")); }
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.headers.get("content-type"), Some("application/json"));
+    Ok(Response::new(201, &req.body))
+}
+
+// The default example runs without network access.
+fn offline() -> Result<()> {
+    let mut config = Config::new();
+    config.mock = Some(mock);
+    config.on_request = Some(tag);
+    config.on_response = Some(Response::raise_for_status);
+    let client = Client::with_config(config.clone())?;
+    let url = "https://example.invalid/items";
+    assert_eq!(client.get(url).unwrap_err(), Error::Status(429));
+    let invalid = Request::new("GET", url).header("X-Test", "a\r\nb");
+    assert_eq!(client.send(invalid).unwrap_err(), Error::InvalidHeader);
+    let data = loads(r#"{"n":1}"#).unwrap();
+    let request = Request::new("POST", url).json(&data);
+    let response = client.send(request.clone())?;
+    response.raise_for_status()?;
+    assert_eq!(response.json()?, data);
+
+    let async_client = AsyncClient::with_config(config)?;
+    let response = block_on(async_client.send(request))?;
+    assert_eq!(response.status_code, 201);
+    assert_eq!(response.json()?, data);
+    println!("rattlex_httpx sync and async JSON round trips passed.");
+    Ok(())
+}
+
+// integration/run.py compares these observations with Python HTTPX.
+fn record(name: &str, response: Response) -> Result<()> {
+    response.raise_for_status()?;
+    println!("check {}={}", name, response.text()?);
+    Ok(())
+}
+
+fn baseline(client: &Client, config: &Config, args: &[String]) -> Result<()> {
+    let http = &args[1];
+    record("ok", client.get(&format!("{http}/ok"))?)?;
+    let h2 = client.get(&format!("{}/version", args[2]))?;
+    assert_eq!(h2.http_version, "HTTP/2");
+    record("version", h2)?;
+    let fallback = client.get(&format!("{}/version", args[3]))?;
+    assert_eq!(fallback.http_version, "HTTP/1.1");
+    record("fallback", fallback)?;
+    record("chunked", client.get(&format!("{http}/chunked"))?)?;
+    record("gzip", client.get(&format!("{http}/gzip"))?)?;
+    let basic = Request::new("GET", &format!("{http}/basic")).auth(Auth::basic("alice", "secret"));
+    record("auth", client.send(basic)?)?;
+    let echo = Request::new("POST", &format!("{http}/echo")).content(b"hello");
+    record("echo", client.send(echo)?)?;
+
+    let missing = client.get(&format!("{http}/status/404"))?;
+    assert_eq!(missing.text()?, "missing");
+    assert_eq!(missing.raise_for_status(), Err(Error::Status(404)));
+    println!("check status={}", missing.status_code);
+
+    let redirect = Request::new("GET", &format!("{http}/redirect")).follow_redirects(true);
+    let response = client.send(redirect)?;
+    assert_eq!(response.history.len(), 1);
+    assert_eq!(response.history[0].0, 302);
+    record("redirect", response)?;
+    record("cookie", client.get(&format!("{http}/cookie"))?)?;
+    let cross = Request::new("GET", &format!("{http}/cross"))
+        .header("Authorization", "Bearer test-token")
+        .follow_redirects(true);
+    let response = client.send(cross)?;
+    assert_eq!(response.url, format!("{}/auth-header", args[9]));
+    record("cross", response)?;
+
+    let parts = Multipart::new().field("name", "alice")
+        .file("file", "hello.txt", "text/plain", b"hello");
+    let multipart = Request::new("POST", &format!("{http}/multipart")).multipart(parts)?;
+    record("multipart", client.send(multipart)?)?;
+    let mut proxied = config.clone();
+    proxied.proxy = args[5].clone();
+    let proxy_client = Client::with_config(proxied)?;
+    record("proxy", proxy_client.get(&format!("{http}/proxy"))?)?;
+    Ok(())
+}
+
+fn methods(client: &Client, http: &str) -> Result<()> {
+    for (code, expected) in [(303u16, "GET:"), (307u16, "POST:hello")] {
+        let req = Request::new("POST", &format!("{http}/{code}"))
+            .content(b"hello").follow_redirects(true);
+        let response = client.send(req)?;
+        assert_eq!(response.history[0].0, code);
+        assert_eq!(response.text()?, expected);
+    }
+    let url = format!("{http}/method");
+    assert_eq!(client.patch(&url, b"hi")?.text()?, "PATCH:hi");
+    assert_eq!(client.delete(&url)?.text()?, "DELETE:");
+    assert_eq!(client.options(&url)?.text()?, "OPTIONS:");
+    let form = Request::new("POST", &format!("{http}/echo")).form(&[("text", "x + y")]);
+    let response = client.send(form)?;
+    assert_eq!(response.headers.get("content-type"), Some("application/x-www-form-urlencoded"));
+    assert_eq!(response.text()?, "text=x+%2B+y");
+    let digest = Request::new("GET", &format!("{http}/digest")).auth(Auth::digest("alice", "secret"));
+    assert_eq!(client.send(digest)?.text()?, "ok");
+    let socket = format!("{http}/connection");
+    assert_eq!(client.get(&socket)?.text()?, "1");
+    assert_eq!(client.get(&socket)?.text()?, "2");
+    Ok(())
+}
+
+fn boundaries(client: &Client, args: &[String]) -> Result<()> {
+    let http = &args[1];
+    for base in &args[6..9] {
+        assert_eq!(client.get(&format!("{base}/ok")).unwrap_err(), Error::Tls);
+    }
+    for path in ["bad-length", "conflict", "bad-chunk"] {
+        assert_eq!(client.get(&format!("{http}/{path}")).unwrap_err(), Error::Protocol);
+    }
+    let mut timeout = Timeout::millis(5000);
+    timeout.read_ms = 100;
+    let slow = Request::new("GET", &format!("{http}/slow")).timeout(timeout);
+    assert_eq!(client.send(slow).unwrap_err(), Error::ReadTimeout);
+    let cycle = Request::new("GET", &format!("{http}/loop")).follow_redirects(true);
+    assert_eq!(client.send(cycle).unwrap_err(), Error::Redirects);
+
+    let raw = Request::new("GET", &format!("{http}/gzip")).raw();
+    assert!(client.send(raw)?.content.starts_with(&[0x1f, 0x8b]));
+    let mut limited = Config::new();
+    limited.trust_env = false;
+    limited.max_body_bytes = 2;
+    let tiny = Client::with_config(limited)?;
+    assert_eq!(tiny.get(&format!("{http}/ok"))?.text()?, "ok");
+    assert_eq!(tiny.get(&format!("{http}/large")).unwrap_err(), Error::BodyTooLarge);
+    let query = Request::new("GET", &format!("{http}/query")).param("x", "a b");
+    assert_eq!(client.send(query)?.text()?, "x=a+b");
+    let repeated = client.get(&format!("{http}/duplicates"))?;
+    assert_eq!(repeated.headers.get_all("X-Demo"), vec!["one", "two"]);
+    Ok(())
+}
+
+fn streaming(client: &Client, base: &str) -> Result<()> {
+    let head = client.send(Request::new("HEAD", &format!("{base}/ok")))?;
+    assert!(head.content.is_empty());
+    let data = loads(r#"{"n":1}"#).unwrap();
+    let request = Request::new("POST", &format!("{base}/echo")).json(&data);
+    assert_eq!(client.send(request)?.json()?, data);
+
+    let mut upload = client.upload(Request::new("PUT", &format!("{base}/echo")))?;
+    upload.write(b"ab")?;
+    upload.write(b"cd")?;
+    assert_eq!(upload.finish()?.text()?, "abcd");
+
+    let mut stream = client.stream(Request::new("GET", &format!("{base}/large")))?;
+    let mut buffer = [0u8; 4096];
+    let mut total = 0;
+    loop {
+        let n = stream.read(&mut buffer)?;
+        if n == 0 { break; }
+        assert!(buffer[..n].iter().all(|b| *b == b'x'));
+        total += n;
+    }
+    assert_eq!(total, 262144);
+    Ok(())
+}
+
+// The server waits for both streams on the same socket before responding.
+// Only poll unfinished futures, even when both are woken together.
+async fn pair(client: &AsyncClient, base: &str) -> Result<()> {
+    let url_a = format!("{base}/pair/a");
+    let url_b = format!("{base}/pair/b");
+    let mut a = Box::pin(client.get(&url_a));
+    let mut b = Box::pin(client.get(&url_b));
+    let mut first = None;
+    let mut second = None;
+    poll_fn(|cx| {
+        if first.is_none() {
+            if let Poll::Ready(response) = a.as_mut().poll(cx) {
+                first = Some(response);
+            }
+        }
+        if second.is_none() {
+            if let Poll::Ready(response) = b.as_mut().poll(cx) {
+                second = Some(response);
+            }
+        }
+        if first.is_some() && second.is_some() { Poll::Ready(()) } else { Poll::Pending }
+    }).await;
+    assert_eq!(first.unwrap()?.text()?, "paired");
+    assert_eq!(second.unwrap()?.text()?, "paired");
+    Ok(())
+}
+
+async fn asynchronous(client: &AsyncClient, http: &str, h2: &str) -> Result<()> {
+    assert_eq!(client.get(&format!("{http}/version")).await?.text()?, "HTTP/1.1");
+    assert_eq!(client.get(&format!("{h2}/version")).await?.text()?, "HTTP/2");
+    pair(client, h2).await?;
+
+    let hold = client.stream(Request::new("GET", &format!("{h2}/hold"))).await?;
+    let peer = client.stream(Request::new("GET", &format!("{h2}/peer"))).await?;
+    assert_eq!(peer.response.status_code, 200);
+    drop(hold);
+    assert_eq!(peer.collect_async().await?.text()?, "survived");
+
+    let mut upload = client.upload(Request::new("PUT", &format!("{h2}/echo")))?;
+    upload.write_async(b"hello").await?;
+    assert_eq!(upload.finish_async().await?.text()?, "hello");
+    assert_eq!(client.get(&format!("{h2}/goaway")).await?.text()?, "bye");
+    assert_eq!(client.get(&format!("{h2}/ok")).await?.text()?, "ok");
+    Ok(())
+}
+
+fn integration(args: &[String]) -> Result<()> {
+    assert_eq!(args.len(), 10);
+    let mut config = Config::new();
+    config.http2 = true;
+    config.trust_env = false;
+    config.ca_file = args[4].clone();
+    config.max_redirects = 3;
+    let client = Client::with_config(config.clone())?;
+    baseline(&client, &config, args)?;
+    methods(&client, &args[1])?;
+    boundaries(&client, args)?;
+    streaming(&client, &args[1])?;
+    streaming(&client, &args[2])?;
+    let async_client = AsyncClient::with_config(config)?;
+    block_on(asynchronous(&async_client, &args[1], &args[2]))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        offline().unwrap();
+    } else {
+        integration(&args).unwrap();
+    }
+}

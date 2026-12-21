@@ -1,0 +1,9 @@
+module(name = "rattlex_httpx", version = "0.1.0")
+
+# BEGIN rpack dependencies
+bazel_dep(name = "rattlex")
+local_path_override(module_name = "rattlex", path = "../rattlex/rattlex")
+bazel_dep(name = "rattle_json")
+git_override(module_name = "rattle_json", remote = "https://github.com/chigwell/rattle-json.git", commit = "ef1062ef067248bec91e0153b363ba9ac2518121")
+# END rpack dependencies
+bazel_dep(name = "rules_cc", version = "0.2.18")

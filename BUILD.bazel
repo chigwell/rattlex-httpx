@@ -1,0 +1,17 @@
+load("@rattlex//bazel:rules.bzl", "rattlex_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "transport",
+    srcs = ["native/transport.c", "native/url.c"],
+    hdrs = glob(["native/*.h"]),
+    linkopts = ["-l:libcurl.so.4", "-lpthread"],
+)
+
+rattlex_library(
+    name = "rattlex_httpx",
+    visibility = ["//visibility:public"],
+    proved = False,
+    cc_deps = [":transport"],
+    deps = ["@rattlex//library/std", "@rattle_json//:rattle_json", "//wire:http_wire"],
+)

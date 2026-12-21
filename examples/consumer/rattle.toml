@@ -1,0 +1,9 @@
+[package]
+name = "consumer"
+version = "0.1.0"
+
+[toolchain]
+path = "../../../rattlex/rattlex"
+
+[dependencies]
+rattlex_httpx = { path = "../.." }

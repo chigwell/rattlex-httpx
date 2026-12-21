@@ -1,0 +1,122 @@
+//! Total byte operations for HTTP framing. Kept independent of I/O and FFI.
+#![targets("x86_64-linux")]
+
+/// RFC 9110 tchar. Whitespace and separators such as a colon are not token bytes.
+#[total]
+fn token_byte(b: u8) -> bool
+    ensures { result ≡ specs.token b }
+{
+    if b == b'!' { return true; }
+    if b < b'#' { return false; }
+    if b <= b'\'' { return true; }
+    if b < b'*' { return false; }
+    if b <= b'+' { return true; }
+    if b < b'-' { return false; }
+    if b <= b'.' { return true; }
+    if b < b'0' { return false; }
+    if b <= b'9' { return true; }
+    if b < b'A' { return false; }
+    if b <= b'Z' { return true; }
+    if b < b'^' { return false; }
+    if b <= b'z' { return true; }
+    if b == b'|' { return true; }
+    b == b'~'
+}
+
+#[total]
+pub fn valid_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.field_name name.now }
+{
+    if name.is_empty() { return false; }
+    for &byte in name {
+        if !token_byte(byte) { return false; }
+    }
+    true
+}
+
+/// Allow HTAB, space, visible ASCII and obs-text. In particular, never CR or LF.
+#[total]
+pub fn valid_value(value: &[u8]) -> bool
+    ensures { result ≡ specs.value_bytes value.now }
+{
+    for &byte in value {
+        if byte == 127 { return false; }
+        if byte < 32 && byte != 9 { return false; }
+    }
+    true
+}
+
+/// One Content-Length digit. Reject an invalid digit and any overflow before
+/// performing either arithmetic operation in the destination word.
+#[total]
+pub fn decimal_step(n: usize, ascii_digit: u8) -> Option<usize>
+    ensures { result ≡ specs.decimal n ascii_digit }
+{
+    if ascii_digit < b'0' { return None; }
+    if ascii_digit > b'9' { return None; }
+    let digit = (ascii_digit - b'0') as usize;
+    if n > usize::MAX / 10 { return None; }
+    if n == usize::MAX / 10 && digit > usize::MAX % 10 { return None; }
+    Some(n * 10 + digit)
+}
+
+/// Parse exactly one Content-Length field after removing optional whitespace.
+/// A list of values or a sign is not a single decimal length.
+#[total]
+pub fn parse_length(bytes: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.content_length bytes.now }
+{
+    if bytes.is_empty() { return None; }
+    let mut n = 0;
+    for &byte in bytes {
+        n = decimal_step(n, byte)?;
+    }
+    Some(n)
+}
+
+#[total]
+fn copy_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &byte in bytes {
+        out.push(byte);
+    }
+}
+
+/// Append one field line verbatim. The caller validates the name and value.
+#[total]
+pub fn append_field(out: &mut Vec<u8>, name: &[u8], value: &[u8])
+    ensures { out.new ≡ out.old ++ specs.field_line name.now value.now }
+{
+    copy_bytes(out, name);
+    out.push(b':');
+    out.push(b' ');
+    copy_bytes(out, value);
+    out.push(b'\r');
+    out.push(b'\n');
+}
+
+/// RFC 9112 section 6.3, first rule (ordinary requests, outside CONNECT tunnels).
+#[total]
+pub fn body_allowed(head: bool, status: u16) -> bool
+    ensures { result ≡ specs.has_body head status }
+{
+    if head { return false; }
+    if status >= 100 && status < 200 { return false; }
+    if status == 204 { return false; }
+    status != 304
+}
+
+/// Bound a read both by the bytes left in the message and the buffer size.
+#[total]
+pub fn read_size(remaining: usize, capacity: usize) -> usize
+    ensures room { result ≤ capacity }
+    ensures framed { result ≤ remaining }
+    ensures progress { result ≡ min remaining capacity }
+{
+    if remaining < capacity { return remaining; }
+    capacity
+}
+
+#[cfg(test)]
+mod tests;
